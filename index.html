@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<title>Симулятор ТВ-дисторсии — JAI GO-5103C-PGE</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 20px; background: #f5f5f5; }
+  .controls { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; }
+  .controls input[type=range] { width: 300px; }
+  .controls input[type=number] { width: 80px; }
+  .tabs { display: flex; gap: 4px; margin-bottom: 8px; }
+  .tabs button { padding: 8px 16px; border: 1px solid #ccc; background: #fff; cursor: pointer; }
+  .tabs button.active { background: #333; color: #fff; }
+  canvas { background: #fff; border: 1px solid #ccc; display: block; }
+  #summary { margin-top: 12px; font-size: 14px; }
+  #summary table { border-collapse: collapse; }
+  #summary td, #summary th { padding: 4px 10px; border: 1px solid #ddd; text-align: right; }
+  #summary th { text-align: left; }
+</style>
+</head>
+<body>
+<h1>Симулятор карты ТВ-дисторсии</h1>
+<p>Сенсор: JAI GO-5103C-PGE, 2448×2048 px, пиксель 3.45 мкм, соотношение сторон 1.1953125:1</p>
+
+<div class="controls">
+  <label for="tvSlider">ТВ дисторсия, %:</label>
+  <input type="range" id="tvSlider" min="-10" max="10" step="0.01" value="0">
+  <input type="number" id="tvNumber" min="-10" max="10" step="0.01" value="0.00">
+</div>
+
+<div class="tabs">
+  <button id="tabGrid" class="active">Сетка</button>
+  <button id="tabHeatmap">Heatmap</button>
+  <button id="tabVector">Векторное поле</button>
+  <button id="tabProfile">Радиальный профиль</button>
+</div>
+
+<canvas id="canvas" width="800" height="669"></canvas>
+
+<div id="summary"></div>
+
+<script src="distortion-math.js"></script>
+<script>
+(function () {
+  var slider = document.getElementById('tvSlider');
+  var number = document.getElementById('tvNumber');
+  var summaryEl = document.getElementById('summary');
+
+  var canvas = document.getElementById('canvas');
+  var ctx = canvas.getContext('2d');
+  var tabs = {
+    grid: document.getElementById('tabGrid'),
+    heatmap: document.getElementById('tabHeatmap'),
+    vector: document.getElementById('tabVector'),
+    profile: document.getElementById('tabProfile'),
+  };
+  var activeTab = 'grid';
+
+  function setActiveTab(name) {
+    activeTab = name;
+    Object.keys(tabs).forEach(function (key) {
+      tabs[key].classList.toggle('active', key === name);
+    });
+    render();
+  }
+
+  tabs.grid.addEventListener('click', function () { setActiveTab('grid'); });
+  tabs.heatmap.addEventListener('click', function () { setActiveTab('heatmap'); });
+  tabs.vector.addEventListener('click', function () { setActiveTab('vector'); });
+  tabs.profile.addEventListener('click', function () { setActiveTab('profile'); });
+
+  var math = window.DistortionMath;
+  var HALF_WIDTH_NORM = math.HALF_WIDTH_NORM;
+  var HALF_HEIGHT_NORM = math.HALF_HEIGHT_NORM;
+  var SENSOR = math.SENSOR;
+
+  function displacementPercent(x, y, k) {
+    var ru = Math.sqrt(x * x + y * y);
+    if (ru === 0) return 0;
+    var rd = math.applyDivisionModel(k, ru);
+    return ((rd - ru) / ru) * 100;
+  }
+
+  function colorForValue(v, maxAbs) {
+    var t = Math.max(-1, Math.min(1, v / maxAbs));
+    var g;
+    if (t >= 0) {
+      g = Math.round(255 * (1 - t));
+      return 'rgb(255,' + g + ',' + g + ')';
+    }
+    g = Math.round(255 * (1 + t));
+    return 'rgb(' + g + ',' + g + ',255)';
+  }
+
+  function drawHeatmap(ctx, canvas, k) {
+    var cellsX = 60;
+    var cellsY = Math.round((cellsX / (2 * HALF_WIDTH_NORM)) * (2 * HALF_HEIGHT_NORM));
+    var cellW = canvas.width / cellsX;
+    var cellH = canvas.height / cellsY;
+    // Assumes the corner has the max |displacement| in the frame — true for k
+    // within solveKForTV's supported range (division model is monotonic in r).
+    var maxAbs = Math.max(1, Math.abs(displacementPercent(HALF_WIDTH_NORM, HALF_HEIGHT_NORM, k)));
+    var i, j, px, py, x, y, v;
+    for (i = 0; i < cellsX; i++) {
+      for (j = 0; j < cellsY; j++) {
+        px = (i + 0.5) * cellW;
+        py = (j + 0.5) * cellH;
+        x = ((px - canvas.width / 2) / canvas.height) * (2 * HALF_HEIGHT_NORM);
+        y = -((py - canvas.height / 2) / canvas.height) * (2 * HALF_HEIGHT_NORM);
+        v = displacementPercent(x, y, k);
+        ctx.fillStyle = colorForValue(v, maxAbs);
+        ctx.fillRect(i * cellW, j * cellH, cellW + 1, cellH + 1);
+      }
+    }
+    drawHeatmapLegend(ctx, canvas, maxAbs);
+  }
+
+  function drawHeatmapLegend(ctx, canvas, maxAbs) {
+    var w = 200, h = 14, x = canvas.width - w - 10, y = 10, i, v;
+    for (i = 0; i < w; i++) {
+      v = (-1 + (2 * i) / w) * maxAbs;
+      ctx.fillStyle = colorForValue(v, maxAbs);
+      ctx.fillRect(x + i, y, 1, h);
+    }
+    ctx.strokeStyle = '#333';
+    ctx.strokeRect(x, y, w, h);
+    ctx.fillStyle = '#000';
+    ctx.font = '11px sans-serif';
+    ctx.fillText('-' + maxAbs.toFixed(1) + '%', x, y + h + 12);
+    ctx.fillText('+' + maxAbs.toFixed(1) + '%', x + w - 30, y + h + 12);
+  }
+
+  // Reads canvas from the enclosing closure, not from any canvas param a caller might pass in.
+  function normToCanvas(x, y) {
+    var scale = canvas.height / (2 * HALF_HEIGHT_NORM);
+    var cx = canvas.width / 2 + x * scale;
+    var cy = canvas.height / 2 - y * scale;
+    return [cx, cy];
+  }
+
+  function distortPoint(x, y, k) {
+    var ru = Math.sqrt(x * x + y * y);
+    if (ru === 0) return [0, 0];
+    var rd = math.applyDivisionModel(k, ru);
+    var scale = rd / ru;
+    return [x * scale, y * scale];
+  }
+
+  function drawArrow(ctx, x0, y0, x1, y1) {
+    var dx = x1 - x0;
+    var dy = y1 - y0;
+    var len = Math.sqrt(dx * dx + dy * dy);
+    if (len < 0.5) return;
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    ctx.lineTo(x1, y1);
+    ctx.stroke();
+    var angle = Math.atan2(dy, dx);
+    var headLen = Math.min(4, len * 0.4);
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x1 - headLen * Math.cos(angle - Math.PI / 6), y1 - headLen * Math.sin(angle - Math.PI / 6));
+    ctx.lineTo(x1 - headLen * Math.cos(angle + Math.PI / 6), y1 - headLen * Math.sin(angle + Math.PI / 6));
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function drawVectorField(ctx, canvas, k) {
+    var cols = 12, rows = 10, scaleArrow = 4;
+    ctx.strokeStyle = '#c0392b';
+    ctx.fillStyle = '#c0392b';
+    var i, j, x, y, p, dx, dy, ex, ey, a, b;
+    for (i = 0; i <= cols; i++) {
+      for (j = 0; j <= rows; j++) {
+        x = -HALF_WIDTH_NORM + (2 * HALF_WIDTH_NORM * i) / cols;
+        y = -HALF_HEIGHT_NORM + (2 * HALF_HEIGHT_NORM * j) / rows;
+        p = distortPoint(x, y, k);
+        dx = p[0]; dy = p[1];
+        ex = x + (dx - x) * scaleArrow;
+        ey = y + (dy - y) * scaleArrow;
+        a = normToCanvas(x, y);
+        b = normToCanvas(ex, ey);
+        drawArrow(ctx, a[0], a[1], b[0], b[1]);
+      }
+    }
+  }
+
+  function drawRadialProfile(ctx, canvas, k) {
+    var rCornerMax = Math.sqrt(HALF_WIDTH_NORM * HALF_WIDTH_NORM + HALF_HEIGHT_NORM * HALF_HEIGHT_NORM);
+    var marginL = 50, marginR = 20, marginT = 20, marginB = 40;
+    var plotW = canvas.width - marginL - marginR;
+    var plotH = canvas.height - marginT - marginB;
+    var N = 200, i, r, v, maxAbs = 0;
+    var points = [];
+    for (i = 0; i <= N; i++) {
+      r = (rCornerMax * i) / N;
+      v = r === 0 ? 0 : displacementPercent(r, 0, k);
+      points.push([r, v]);
+      maxAbs = Math.max(maxAbs, Math.abs(v));
+    }
+    maxAbs = Math.max(maxAbs, 1);
+
+    function toXY(rr, vv) {
+      var px = marginL + (rr / rCornerMax) * plotW;
+      var py = marginT + plotH / 2 - (vv / maxAbs) * (plotH / 2);
+      return [px, py];
+    }
+
+    ctx.strokeStyle = '#888';
+    ctx.beginPath();
+    ctx.moveTo(marginL, marginT + plotH / 2);
+    ctx.lineTo(marginL + plotW, marginT + plotH / 2);
+    ctx.moveTo(marginL, marginT);
+    ctx.lineTo(marginL, marginT + plotH);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#2980b9';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    points.forEach(function (p, idx) {
+      var xy = toXY(p[0], p[1]);
+      if (idx === 0) ctx.moveTo(xy[0], xy[1]); else ctx.lineTo(xy[0], xy[1]);
+    });
+    ctx.stroke();
+
+    ctx.fillStyle = '#c0392b';
+    [HALF_HEIGHT_NORM, rCornerMax].forEach(function (r0) {
+      var v0 = displacementPercent(r0, 0, k);
+      var xy = toXY(r0, v0);
+      ctx.beginPath();
+      ctx.arc(xy[0], xy[1], 4, 0, 2 * Math.PI);
+      ctx.fill();
+    });
+
+    ctx.fillStyle = '#000';
+    ctx.font = '11px sans-serif';
+    ctx.fillText('0', marginL - 4, marginT + plotH + 14);
+    ctx.fillText('1 (угол)', marginL + plotW - 30, marginT + plotH + 14);
+    ctx.fillText('Смещение, %', 4, marginT - 6);
+    ctx.fillText('r / r_corner', marginL + plotW / 2 - 20, marginT + plotH + 28);
+  }
+
+  function drawGrid(ctx, canvas, k) {
+    var cols = 13, rows = 11, segs = 40;
+    ctx.strokeStyle = '#333';
+    ctx.lineWidth = 1;
+    var i, s, j, x, y, dx, dy, p, cx, cy;
+    for (i = 0; i <= cols; i++) {
+      x = -HALF_WIDTH_NORM + (2 * HALF_WIDTH_NORM * i) / cols;
+      ctx.beginPath();
+      for (s = 0; s <= segs; s++) {
+        y = -HALF_HEIGHT_NORM + (2 * HALF_HEIGHT_NORM * s) / segs;
+        p = distortPoint(x, y, k);
+        dx = p[0]; dy = p[1];
+        var c = normToCanvas(dx, dy);
+        cx = c[0]; cy = c[1];
+        if (s === 0) ctx.moveTo(cx, cy); else ctx.lineTo(cx, cy);
+      }
+      ctx.stroke();
+    }
+    for (j = 0; j <= rows; j++) {
+      y = -HALF_HEIGHT_NORM + (2 * HALF_HEIGHT_NORM * j) / rows;
+      ctx.beginPath();
+      for (s = 0; s <= segs; s++) {
+        x = -HALF_WIDTH_NORM + (2 * HALF_WIDTH_NORM * s) / segs;
+        p = distortPoint(x, y, k);
+        dx = p[0]; dy = p[1];
+        var c2 = normToCanvas(dx, dy);
+        cx = c2[0]; cy = c2[1];
+        if (s === 0) ctx.moveTo(cx, cy); else ctx.lineTo(cx, cy);
+      }
+      ctx.stroke();
+    }
+  }
+
+  function drawSummary(k, targetDt) {
+    var dtCheck = math.computeTVDistortion(k, HALF_WIDTH_NORM, HALF_HEIGHT_NORM);
+    var centerEdgeDisp = displacementPercent(0, HALF_HEIGHT_NORM, k);
+    var cornerDisp = displacementPercent(HALF_WIDTH_NORM, HALF_HEIGHT_NORM, k);
+    var pxHalfHeight = SENSOR.heightPx / 2;
+    var pxHalfDiag = Math.sqrt(Math.pow(SENSOR.widthPx / 2, 2) + Math.pow(SENSOR.heightPx / 2, 2));
+
+    summaryEl.innerHTML =
+      '<table>' +
+      '<tr><th>Параметр</th><th>Значение</th></tr>' +
+      '<tr><td>Введённая ТВ дисторсия</td><td>' + targetDt.toFixed(2) + ' %</td></tr>' +
+      '<tr><td>Пересчитанная ТВ дисторсия (проверка)</td><td>' + dtCheck.toFixed(2) + ' %</td></tr>' +
+      '<tr><td>Коэффициент модели k</td><td>' + k.toFixed(6) + '</td></tr>' +
+      '<tr><td>Смещение на верхней кромке по центру (x=0)</td><td>' + centerEdgeDisp.toFixed(2) + ' % / ' + (centerEdgeDisp / 100 * pxHalfHeight).toFixed(1) + ' px</td></tr>' +
+      '<tr><td>Смещение в углу кадра</td><td>' + cornerDisp.toFixed(2) + ' % / ' + (cornerDisp / 100 * pxHalfDiag).toFixed(1) + ' px</td></tr>' +
+      '</table>';
+  }
+
+  function render() {
+    var targetDt = parseFloat(number.value);
+    if (isNaN(targetDt)) return;
+    var k = math.solveKForTV(targetDt, HALF_WIDTH_NORM, HALF_HEIGHT_NORM);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    if (activeTab === 'grid') drawGrid(ctx, canvas, k);
+    else if (activeTab === 'heatmap') drawHeatmap(ctx, canvas, k);
+    else if (activeTab === 'vector') drawVectorField(ctx, canvas, k);
+    else if (activeTab === 'profile') drawRadialProfile(ctx, canvas, k);
+    drawSummary(k, targetDt);
+  }
+
+  function syncFromSlider() {
+    number.value = parseFloat(slider.value).toFixed(2);
+    render();
+  }
+  function syncFromNumber() {
+    var v = parseFloat(number.value);
+    if (isNaN(v)) return;
+    v = Math.min(10, Math.max(-10, v));
+    slider.value = v;
+    number.value = v.toFixed(2);
+    render();
+  }
+  slider.addEventListener('input', syncFromSlider);
+  number.addEventListener('change', syncFromNumber);
+
+  render();
+})();
+</script>
+</body>
+</html>
